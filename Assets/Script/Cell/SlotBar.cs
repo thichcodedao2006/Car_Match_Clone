@@ -3,11 +3,15 @@ using UnityEngine;
 
 /*
  * Hàng chờ m ô nằm dưới lưới.
- *  - Add(block): đặt xe vào hàng chờ (xếp cạnh xe cùng màu), rồi kiểm tra gộp 3.
- *  - Đủ 3 xe cùng màu -> xoá, dồn các xe còn lại.
- *  - Hàng chờ đầy sau khi kiểm tra gộp -> signal thua
  *
- * Logic dựa trên block.data (BlockData), view chỉ đặt vị trí theo sau.
+ * Luồng 2 bước:
+ *  - Reserve(block): gọi NGAY khi bấm xe có đường đi. Xe được xếp vào ô trống
+ *    cuối hàng (không gom theo màu) và giữ chỗ, dù vẫn đang chạy trên lưới.
+ *  - Arrive(block): gọi khi xe chạy tới slot. Lúc này mới kiểm tra gộp 3
+ *    (chỉ tính các xe đã tới).
+ *
+ * Thua khi: hàng chờ đầy, mọi xe đã tới và không gộp được nữa -> OnFull.
+ * Xe đã tới sẽ tự trượt mượt về đúng vị trí khi danh sách thay đổi.
  */
 public class SlotBar : MonoBehaviour
 {
@@ -24,20 +28,42 @@ public class SlotBar : MonoBehaviour
     [Header("Rules")]
     public int matchCount = 3;
 
-    public event System.Action<BlockColor> OnMatched;
+    [Header("Animation")]
+    [Tooltip("Tốc độ xe trong hàng chờ trượt sang chỗ mới")]
+    public float shiftSpeed = 12f;
+
     public event System.Action OnFull;
     public event System.Action OnChanged;
 
-    readonly List<Block> _slots = new List<Block>();
+    class Entry
+    {
+        public Block block;
+        public bool arrived;
+    }
+
+    readonly List<Entry> _slots = new List<Entry>();
     int _capacity;
     float _cellSize = 1f;
     float _blockHeight = 1f;
     const string TILES_NAME = "SlotTiles";
 
     public int Capacity => _capacity > 0 ? _capacity : previewCapacity;
-    public int Count => _slots.Count;
+    public int Count => _slots.Count;              // tính cả xe đang chạy tới (đã giữ chỗ)
     public bool IsFull => Count >= Capacity;
     public bool IsEmpty => Count == 0;
+    public bool CanReserve => !IsFull;
+
+    public int ArrivedCount
+    {
+        get
+        {
+            int n = 0;
+            foreach (var e in _slots) if (e.arrived) n++;
+            return n;
+        }
+    }
+
+    bool AllArrived => ArrivedCount == Count;
 
     // ───────────────────────── Setup ─────────────────────────
 
@@ -55,7 +81,6 @@ public class SlotBar : MonoBehaviour
             g.min.z - gapBelowGrid - _cellSize * 0.5f);
         transform.rotation = grid.transform.rotation;
 
-        // Sinh tấm nền cho từng slot
         if (slotTilePrefab != null)
         {
             var tiles = new GameObject(TILES_NAME).transform;
@@ -70,21 +95,18 @@ public class SlotBar : MonoBehaviour
 
     public void Clear()
     {
-        // Xoá tấm nền slot cũ
         var oldTiles = transform.Find(TILES_NAME);
-        if (oldTiles != null)
-        {
-            if (Application.isPlaying) Destroy(oldTiles.gameObject);
-            else DestroyImmediate(oldTiles.gameObject);
-        }
+        if (oldTiles != null) DestroyObj(oldTiles.gameObject);
 
-        foreach (var b in _slots)
-            if (b != null)
-            {
-                if (Application.isPlaying) Destroy(b.gameObject);
-                else DestroyImmediate(b.gameObject);
-            }
+        foreach (var e in _slots)
+            if (e.block != null) DestroyObj(e.block.gameObject);
         _slots.Clear();
+    }
+
+    static void DestroyObj(GameObject go)
+    {
+        if (Application.isPlaying) Destroy(go);
+        else DestroyImmediate(go);
     }
 
     // ───────────────────────── Vị trí ─────────────────────────
@@ -95,6 +117,13 @@ public class SlotBar : MonoBehaviour
         return transform.TransformPoint(new Vector3(x, 0f, 0f));
     }
 
+    /// Vị trí slot mà block đang giữ chỗ. Có thể thay đổi theo thời gian (gộp, chèn xe mới).
+    public Vector3 GetReservedPosition(Block block)
+    {
+        int i = IndexOf(block);
+        return i >= 0 ? GetSlotPosition(i) : block.transform.position;
+    }
+
     public Bounds GetBounds()
     {
         float width = (Capacity - 1) * spacing + _cellSize;
@@ -102,31 +131,48 @@ public class SlotBar : MonoBehaviour
         return new Bounds(center, new Vector3(width, _blockHeight, _cellSize));
     }
 
+    int IndexOf(Block block)
+    {
+        for (int i = 0; i < _slots.Count; i++)
+            if (_slots[i].block == block) return i;
+        return -1;
+    }
+
     // ───────────────────────── Logic ─────────────────────────
 
-    public bool CanAdd => !IsFull;
-
-    public bool Add(Block block)
+    /// Giữ chỗ cho xe ngay khi bấm. Trả về false nếu hàng chờ đã kín chỗ.
+    public bool Reserve(Block block)
     {
-        if (block == null || IsFull) return false;
+        if (block == null || IsFull || IndexOf(block) >= 0) return false;
 
-        int insertAt = _slots.Count;
-        for (int i = _slots.Count - 1; i >= 0; i--)
-        {
-            if (_slots[i].data.color == block.data.color)
-            {
-                insertAt = i + 1;
-                break;
-            }
-        }
-        _slots.Insert(insertAt, block);
+        // Luôn xếp vào ô trống cuối hàng, không gom theo màu
+        _slots.Add(new Entry { block = block, arrived = false });
+        OnChanged?.Invoke();
+        return true;
+    }
+
+    /// Xe đã chạy tới slot: chốt vị trí, kiểm tra gộp 3, kiểm tra thua.
+    public void Arrive(Block block)
+    {
+        int i = IndexOf(block);
+        if (i < 0) return;
+
+        _slots[i].arrived = true;
         block.transform.SetParent(transform, true);
+        block.transform.SetPositionAndRotation(GetSlotPosition(i), transform.rotation);
 
         ResolveMatches();
-        RefreshPositions();
         OnChanged?.Invoke();
 
-        if (IsFull) OnFull?.Invoke();
+        // Chỉ thua khi mọi xe đã tới mà vẫn đầy (xe đang chạy có thể còn tạo ra bộ 3)
+        if (IsFull && AllArrived) OnFull?.Invoke();
+    }
+
+    /// Giữ lại cho tiện test: giữ chỗ và tới nơi ngay lập tức.
+    public bool Add(Block block)
+    {
+        if (!Reserve(block)) return false;
+        Arrive(block);
         return true;
     }
 
@@ -137,14 +183,15 @@ public class SlotBar : MonoBehaviour
         {
             found = false;
             var counts = new Dictionary<BlockColor, int>();
-            foreach (var b in _slots)
+            foreach (var e in _slots)
             {
-                var c = b.data.color;
+                if (!e.arrived) continue;          // xe đang chạy chưa được tính
+                var c = e.block.data.color;
                 counts[c] = counts.TryGetValue(c, out var n) ? n + 1 : 1;
                 if (counts[c] >= matchCount)
                 {
-                    RemoveColor(c, matchCount);
-                    OnMatched?.Invoke(c);
+                    RemoveArrived(c, matchCount);
+                    EventBus.RaiseMatched(c);
                     found = true;
                     break;
                 }
@@ -152,28 +199,30 @@ public class SlotBar : MonoBehaviour
         }
     }
 
-    void RemoveColor(BlockColor color, int amount)
+    void RemoveArrived(BlockColor color, int amount)
     {
         for (int i = 0; i < _slots.Count && amount > 0;)
         {
-            if (_slots[i].data.color == color)
+            var e = _slots[i];
+            if (e.arrived && e.block.data.color == color)
             {
-                var b = _slots[i];
                 _slots.RemoveAt(i);
-                if (Application.isPlaying) Destroy(b.gameObject);
-                else DestroyImmediate(b.gameObject);
+                DestroyObj(e.block.gameObject);
                 amount--;
             }
             else i++;
         }
     }
 
-    void RefreshPositions()
+    // Xe đã tới trượt mượt về đúng vị trí khi danh sách thay đổi
+    void Update()
     {
         for (int i = 0; i < _slots.Count; i++)
         {
-            _slots[i].transform.position = GetSlotPosition(i);
-            _slots[i].transform.rotation = transform.rotation;
+            var e = _slots[i];
+            if (!e.arrived || e.block == null) continue;
+            var t = e.block.transform;
+            t.position = Vector3.MoveTowards(t.position, GetSlotPosition(i), shiftSpeed * Time.deltaTime);
         }
     }
 

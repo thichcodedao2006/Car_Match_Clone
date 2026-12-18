@@ -8,33 +8,58 @@ public enum GameState { Playing, Win, Lose }
 /*
  * Điều phối một ván chơi:
  *   InputController -> HandleBlockClicked -> PathFinder -> grid.RemoveBlock
- *   -> xe chạy theo đường đi -> ra làn chờ -> slotBar.Add -> kiểm tra thắng/thua.
+ *   -> slotBar.Reserve (giữ chỗ ngay) -> xe chạy tới slot đã giữ
+ *   -> slotBar.Arrive (gộp 3) -> kiểm tra thắng/thua.
  *
- * Giữ chỗ (_incoming): xe vừa bấm được tính là đã chiếm 1 slot ngay lúc bấm,
- * để người chơi bấm nhanh nhiều xe liên tiếp cũng không vượt quá số slot.
+ * Level: GameManager giữ danh sách LevelData. Thắng -> đợi nextLevelDelay giây
+ * -> phát EventBus.LevelChanged(level mới) -> GridManager nhận signal và build lại.
+ * Trạng thái ván (Playing/Win/Lose) phát qua EventBus.GameStateChanged.
  *
- * Phím R: chơi lại màn hiện tại.
+ * Đích của xe được đọc lại mỗi frame, vì slot đã giữ có thể dịch
+ * khi xe khác chen vào hoặc khi có bộ 3 bị gộp.
+ *
+ * Phím R: chơi lại màn hiện tại. Phím N: qua màn tiếp (để test).
  */
 public class GameManager : MonoBehaviour
 {
-    [Header("References")]
+    [Header("References (để trống sẽ tự tìm trong scene)")]
     public GridManager grid;
     public SlotBar slotBar;
     public InputController input;
 
+    [Header("Levels")]
+    public List<LevelData> levels = new List<LevelData>();
+    [Tooltip("Màn bắt đầu khi bấm Play (để test nhanh một màn)")]
+    public int startLevelIndex = 0;
+    [Tooltip("Thời gian chờ sau khi thắng trước khi chuyển màn")]
+    public float nextLevelDelay = 1.2f;
+    [Tooltip("Hết danh sách thì quay lại màn đầu")]
+    public bool loopLevels = true;
+
     [Header("Movement")]
-    public float moveSpeed = 10f;      
-    public float turnSpeed = 900f;     
+    public float moveSpeed = 10f;
+    public float turnSpeed = 900f;
 
     [Header("Debug")]
     public bool showDebugGUI = true;
 
     public GameState State { get; private set; } = GameState.Playing;
-    public event System.Action<GameState> OnStateChanged;
 
-    int _incoming;   
+    public int CurrentLevelIndex { get; private set; }
+    public LevelData CurrentLevel =>
+        CurrentLevelIndex >= 0 && CurrentLevelIndex < levels.Count ? levels[CurrentLevelIndex] : null;
 
     // ───────────────────────── Vòng đời ─────────────────────────
+
+    void Reset() => FindReferences();      // gắn component trong Editor là tự điền sẵn
+    void Awake() => FindReferences();      // phòng khi chưa điền: tìm trước OnEnable
+
+    void FindReferences()
+    {
+        if (grid == null) grid = FindFirstObjectByType<GridManager>();
+        if (slotBar == null) slotBar = FindFirstObjectByType<SlotBar>();
+        if (input == null) input = FindFirstObjectByType<InputController>();
+    }
 
     void OnEnable()
     {
@@ -50,20 +75,74 @@ public class GameManager : MonoBehaviour
 
     void Start()
     {
-        SetState(GameState.Playing);
+        if (levels.Count > 0)
+        {
+            LoadLevel(startLevelIndex);
+        }
+        else
+        {
+            Debug.LogWarning("[GameManager] Danh sách levels trống, build level đang gán trong GridManager.", this);
+            grid.Build();
+            SetState(GameState.Playing);
+        }
     }
 
     void Update()
     {
         var kb = Keyboard.current;
-        if (kb != null && kb.rKey.wasPressedThisFrame) Restart();
+        if (kb == null) return;
+        if (kb.rKey.wasPressedThisFrame) Restart();
+        if (kb.nKey.wasPressedThisFrame) NextLevel();
+    }
+
+    // ───────────────────────── Level ─────────────────────────
+
+    public void LoadLevel(int index)
+    {
+        if (levels.Count == 0) return;
+
+        StopAllCoroutines();   // dừng xe đang chạy / đếm giờ chuyển màn
+        CurrentLevelIndex = Mathf.Clamp(index, 0, levels.Count - 1);
+        var level = levels[CurrentLevelIndex];
+
+        if (level == null)
+        {
+            Debug.LogError($"[GameManager] levels[{CurrentLevelIndex}] đang trống.", this);
+            return;
+        }
+
+        Debug.Log($"[GameManager] Load level {CurrentLevelIndex + 1}/{levels.Count}: {level.name}");
+        EventBus.RaiseLevelChanged(level);   // GridManager nhận và build lại
+        SetState(GameState.Playing);
+    }
+
+    public void NextLevel()
+    {
+        if (levels.Count == 0) return;
+
+        int next = CurrentLevelIndex + 1;
+        if (next >= levels.Count)
+        {
+            if (!loopLevels)
+            {
+                Debug.Log("[GameManager] Đã qua hết các màn.");
+                return;
+            }
+            next = 0;
+        }
+        LoadLevel(next);
+    }
+
+    IEnumerator NextLevelAfterDelay()
+    {
+        yield return new WaitForSeconds(nextLevelDelay);
+        NextLevel();
     }
 
     public void Restart()
     {
-        StopAllCoroutines();   
-        _incoming = 0;
-        grid.Build();          
+        StopAllCoroutines();
+        grid.Build();
         SetState(GameState.Playing);
     }
 
@@ -74,21 +153,20 @@ public class GameManager : MonoBehaviour
         if (State != GameState.Playing || block == null || block.data == null) return;
         if (!block.data.moveable) return;
 
-        Vector2Int pos = Vector2Int.RoundToInt(block.currentPosition);
+        Vector2Int pos = block.currentPosition;
+        if (grid.GetBlockView(pos) != block) return;   // xe đã rời lưới
 
-        if (grid.GetBlockView(pos) != block) return;
-
-        if (slotBar.Count + _incoming >= slotBar.Capacity) return;
+        if (!slotBar.CanReserve) return;               // hàng chờ đã kín chỗ (tính cả xe đang chạy)
 
         List<Vector2Int> path = PathFinder.FindPathToExit(grid, pos);
         if (path == null || path.Count == 0)
         {
-            StartCoroutine(Shake(block.transform));   
+            StartCoroutine(Shake(block.transform));
             return;
         }
 
-        grid.RemoveBlock(pos);   
-        _incoming++;
+        grid.RemoveBlock(pos);
+        slotBar.Reserve(block);                        // giữ chỗ ngay lúc bấm
         StartCoroutine(DriveToSlot(block, path));
     }
 
@@ -96,41 +174,50 @@ public class GameManager : MonoBehaviour
     {
         Transform t = block.transform;
 
+        // 1. Chạy theo đường BFS
         for (int i = 1; i < path.Count; i++)
-            yield return MoveTo(t, grid.GridToWorld(path[i]));
+        {
+            Vector3 p = grid.GridToWorld(path[i]);
+            yield return MoveTo(t, () => p);
+        }
 
+        // 2. Ra khỏi lưới, xuống làn trống giữa lưới và slot bar
         Vector2Int exit = path[path.Count - 1];
-        Vector3 lanePoint = grid.GridToWorld(exit.x, exit.y + 1);
-        yield return MoveTo(t, lanePoint);
+        Vector3 lane = grid.GridToWorld(exit.x, exit.y + 1);
+        yield return MoveTo(t, () => lane);
 
-        int targetIndex = Mathf.Min(slotBar.Count, slotBar.Capacity - 1);
-        Vector3 slotPos = slotBar.GetSlotPosition(targetIndex);
-        yield return MoveTo(t, new Vector3(slotPos.x, lanePoint.y, lanePoint.z));
-        yield return MoveTo(t, slotPos);
+        // 3. Chạy ngang theo làn tới cột của slot đã giữ, rồi vào slot.
+        //    Đích đọc lại mỗi frame vì slot có thể dịch.
+        yield return MoveTo(t, () =>
+        {
+            Vector3 s = slotBar.GetReservedPosition(block);
+            return new Vector3(s.x, lane.y, lane.z);
+        });
+        yield return MoveTo(t, () => slotBar.GetReservedPosition(block));
 
-        _incoming--;
-        slotBar.Add(block);     
-
+        // 4. Tới nơi: SlotBar gộp 3 / báo đầy
+        slotBar.Arrive(block);
         CheckWin();
     }
 
-    IEnumerator MoveTo(Transform t, Vector3 target)
+    IEnumerator MoveTo(Transform t, System.Func<Vector3> target)
     {
-        if (t == null) yield break;
-
-        Vector3 dir = target - t.position;
-        dir.y = 0f;
-        bool hasDir = dir.sqrMagnitude > 0.0001f;
-        Quaternion look = hasDir ? Quaternion.LookRotation(dir, Vector3.up) : t.rotation;
-
-        while (t != null && (t.position - target).sqrMagnitude > 0.0001f)
+        while (t != null)
         {
-            t.position = Vector3.MoveTowards(t.position, target, moveSpeed * Time.deltaTime);
-            if (hasDir)
-                t.rotation = Quaternion.RotateTowards(t.rotation, look, turnSpeed * Time.deltaTime);
+            Vector3 goal = target();
+            Vector3 dir = goal - t.position;
+            dir.y = 0f;
+            if (dir.sqrMagnitude < 0.0001f)
+            {
+                t.position = goal;
+                yield break;
+            }
+
+            t.position = Vector3.MoveTowards(t.position, goal, moveSpeed * Time.deltaTime);
+            t.rotation = Quaternion.RotateTowards(t.rotation,
+                Quaternion.LookRotation(dir, Vector3.up), turnSpeed * Time.deltaTime);
             yield return null;
         }
-        if (t != null) t.position = target;
     }
 
     IEnumerator Shake(Transform t, float duration = 0.25f, float strength = 0.08f)
@@ -157,8 +244,11 @@ public class GameManager : MonoBehaviour
     void CheckWin()
     {
         if (State != GameState.Playing) return;
-        if (_incoming == 0 && slotBar.IsEmpty && grid.IsCleared())
+        if (slotBar.IsEmpty && grid.IsCleared())
+        {
             SetState(GameState.Win);
+            StartCoroutine(NextLevelAfterDelay());
+        }
     }
 
     void SetState(GameState s)
@@ -166,16 +256,17 @@ public class GameManager : MonoBehaviour
         State = s;
         if (input != null) input.inputEnabled = (s == GameState.Playing);
         Debug.Log($"[GameManager] State = {s}");
-        OnStateChanged?.Invoke(s);
+        EventBus.RaiseGameStateChanged(s);
     }
 
-    // ───────────────────────── Debug GUI (tạm, thay bằng UI sau) ─────────────────────────
+    // ───────────────────────── Debug GUI ─────────────────────────
 
     void OnGUI()
     {
-        if (!showDebugGUI) return;
+        if (!showDebugGUI || slotBar == null) return;
         var style = new GUIStyle(GUI.skin.label) { fontSize = Mathf.RoundToInt(Screen.height * 0.025f) };
-        string text = $"State: {State}   Slot: {slotBar.Count}/{slotBar.Capacity} (+{_incoming})   [R] chơi lại";
+        string lv = levels.Count > 0 ? $"Level {CurrentLevelIndex + 1}/{levels.Count}   " : "";
+        string text = $"{lv}State: {State}   Slot: {slotBar.ArrivedCount} tới / {slotBar.Count} giữ / {slotBar.Capacity}   [R] chơi lại  [N] màn tiếp";
         GUI.Label(new Rect(20, 20, Screen.width - 40, Screen.height * 0.05f), text, style);
     }
 }

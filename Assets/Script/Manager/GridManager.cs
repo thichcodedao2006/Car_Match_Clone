@@ -1,4 +1,5 @@
-﻿using UnityEngine;
+﻿using System.Runtime.InteropServices.WindowsRuntime;
+using UnityEngine;
 
 /*
  * Quản lý lưới: đọc LevelData -> tạo ma trận CellData -> sinh Block lên scene.
@@ -18,6 +19,8 @@ public class GridManager : MonoBehaviour
     public Block blockPrefab;
     [Tooltip("Tấm sàn đặt dưới mỗi ô hợp lệ (chỉ để hiển thị, có thể để trống)")]
     public GameObject floorTilePrefab;
+    [Tooltip("Khối tường đặt ở ô VOID (chỉ để hiển thị, có thể để trống)")]
+    public GameObject wallPrefab;
 
     [Header("Layout")]
     [Min(0.1f)] public float cellSize = 1f;
@@ -33,12 +36,43 @@ public class GridManager : MonoBehaviour
 
     public int BuildVersion { get; private set; }
 
+    // Signal phat khi du lieu cua Grid thay doi, thay vi de tung Block kiem tra con duong
+    public event System.Action OnGridChanged;
+
     Block[,] _views;
     Transform _container;
     const string CONTAINER_NAME = "Blocks";
 
+    void Reset() => FindReferences();      // gắn component trong Editor là tự điền sẵn
+    void Awake() => FindReferences();
+
+    void FindReferences()
+    {
+        if (slotBar == null) slotBar = FindFirstObjectByType<SlotBar>();
+    }
+
+    void OnEnable()
+    {
+        EventBus.LevelChanged += LoadLevel;
+    }
+
+    void OnDisable()
+    {
+        EventBus.LevelChanged -= LoadLevel;
+    }
+
     void Start()
     {
+        // Có GameManager thì đợi signal EventBus.LevelChanged.
+        // Không có (test riêng lưới) thì tự build level đang gán.
+        if (FindFirstObjectByType<GameManager>() == null) Build();
+    }
+
+    /// Nhận signal đổi level từ GameManager: gán level mới rồi build lại.
+    public void LoadLevel(LevelData newLevel)
+    {
+        if (newLevel == null) return;
+        level = newLevel;
         Build();
     }
 
@@ -72,6 +106,12 @@ public class GridManager : MonoBehaviour
                 if (c == LevelData.VOID_SYMBOL || c == ' ')
                 {
                     cell.cellType = Type.VOID;
+
+                    if (wallPrefab != null)
+                    {
+                        var wall = Instantiate(wallPrefab, GridToWorld(x, y), transform.rotation, GetContainer());
+                        wall.name = $"Wall_{x}_{y}";
+                    }
                     continue;
                 }
 
@@ -104,6 +144,7 @@ public class GridManager : MonoBehaviour
         if (slotBar != null) slotBar.Setup(level.slotCount, this);
 
         BuildVersion++;
+        OnGridChanged?.Invoke();
     }
 
     [ContextMenu("Clear")]
@@ -174,6 +215,8 @@ public class GridManager : MonoBehaviour
 
     public Block GetBlockView(Vector2Int p) => InBounds(p) ? _views[p.x, p.y] : null;
 
+    public Block[,] GetBlocks() => _views;
+
     public bool IsWalkable(Vector2Int p)
     {
         var cell = GetCell(p);
@@ -190,7 +233,8 @@ public class GridManager : MonoBehaviour
 
         var view = _views[p.x, p.y];
         _views[p.x, p.y] = null;
-        if (view != null) view.currentPosition = new Vector2(-1, -1); 
+        if (view != null) view.currentPosition = new Vector2Int(-1, -1); 
+        OnGridChanged?.Invoke();
         return view;
     }
 

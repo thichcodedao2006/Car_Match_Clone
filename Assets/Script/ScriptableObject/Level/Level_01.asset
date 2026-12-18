@@ -14,6 +14,11 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   slotCount: 7
   rows:
-  - RRBR
-  - BYYB
-  - RBYY
+  - xxxxxxx
+  - xxxxxxx
+  - xxYYYxx
+  - xxBBBxx
+  - xxRRRxx
+  - x.....x
+  - x.....x
+  - x.....x
