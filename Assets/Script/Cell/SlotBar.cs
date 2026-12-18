@@ -1,17 +1,29 @@
-﻿using System.Collections.Generic;
+﻿using System.Collections;
+using System.Collections.Generic;
 using UnityEngine;
 
 /*
  * Hàng chờ m ô nằm dưới lưới.
  *
  * Luồng 2 bước:
- *  - Reserve(block): gọi NGAY khi bấm xe có đường đi. Xe được xếp vào ô trống
- *    cuối hàng (không gom theo màu) và giữ chỗ, dù vẫn đang chạy trên lưới.
+ *  - Reserve(block): gọi NGAY khi bấm xe có đường đi và giữ chỗ, dù xe vẫn đang
+ *    chạy trên lưới. Xe được chèn NGAY SAU xe cùng màu gần nhất (tìm từ cuối hàng
+ *    sang trái), các xe phía sau bị đẩy lùi 1 ô. Chưa có xe cùng màu thì xếp cuối hàng.
+ *    Vì luôn chèn như vậy nên xe cùng màu luôn nằm liền nhau thành 1 cụm.
+ *    Màu tính cả xe đang chạy tới (đã giữ chỗ), không chỉ xe đã tới.
  *  - Arrive(block): gọi khi xe chạy tới slot. Lúc này mới kiểm tra gộp 3
  *    (chỉ tính các xe đã tới).
  *
  * Thua khi: hàng chờ đầy, mọi xe đã tới và không gộp được nữa -> OnFull.
  * Xe đã tới sẽ tự trượt mượt về đúng vị trí khi danh sách thay đổi.
+ *
+ * Hiệu ứng gộp 3 (MergeEffect): 3 xe được gỡ khỏi danh sách NGAY khi khớp
+ * (logic thắng/thua, xe khác trượt vào chỗ trống không phải đợi), rồi mới diễn:
+ *   1. Cả 3 xe nâng lên cao (liftHeight).
+ *   2. 2 xe bên bay vào xe ở giữa (theo thứ tự slot), vừa bay vừa thu nhỏ.
+ *   3. Xe giữa kéo dãn trục dọc (stretchY), pivot ở đáy nên dãn lên trên.
+ *   4. Xe giữa thu về 0 rồi biến mất. EventBus.Matched phát lúc 2 xe bên chạm xe giữa.
+ * Dùng Time.deltaTime nên Pause (timeScale = 0) cũng dừng hiệu ứng.
  */
 public class SlotBar : MonoBehaviour
 {
@@ -32,6 +44,19 @@ public class SlotBar : MonoBehaviour
     [Tooltip("Tốc độ xe trong hàng chờ trượt sang chỗ mới")]
     public float shiftSpeed = 12f;
 
+    [Header("Merge Effect")]
+    [Tooltip("Độ cao nâng 3 xe lên trước khi gộp")]
+    public float liftHeight = 0.8f;
+    public float liftDuration = 0.15f;
+    [Tooltip("Thời gian 2 xe bên bay vào xe giữa")]
+    public float gatherDuration = 0.18f;
+    [Tooltip("Tỉ lệ thu nhỏ của 2 xe bên khi chạm xe giữa")]
+    [Range(0.1f, 1f)] public float gatherScale = 0.6f;
+    [Tooltip("Hệ số kéo dãn trục dọc của xe giữa")]
+    public float stretchY = 1.35f;
+    public float stretchDuration = 0.12f;
+    public float vanishDuration = 0.15f;
+
     public event System.Action OnFull;
     public event System.Action OnChanged;
 
@@ -46,6 +71,12 @@ public class SlotBar : MonoBehaviour
     float _cellSize = 1f;
     float _blockHeight = 1f;
     const string TILES_NAME = "SlotTiles";
+
+    readonly List<Block> _merging = new List<Block>();   // xe đang diễn hiệu ứng gộp (đã rời _slots)
+    int _activeMerges;
+
+    /// Còn hiệu ứng gộp đang chạy (GameManager đợi xong mới chuyển màn).
+    public bool IsMerging => _activeMerges > 0;
 
     public int Capacity => _capacity > 0 ? _capacity : previewCapacity;
     public int Count => _slots.Count;              // tính cả xe đang chạy tới (đã giữ chỗ)
@@ -101,6 +132,13 @@ public class SlotBar : MonoBehaviour
         foreach (var e in _slots)
             if (e.block != null) DestroyObj(e.block.gameObject);
         _slots.Clear();
+
+        // Dừng hiệu ứng gộp dở dang (chơi lại / chuyển màn giữa chừng)
+        if (Application.isPlaying) StopAllCoroutines();
+        foreach (var b in _merging)
+            if (b != null) DestroyObj(b.gameObject);
+        _merging.Clear();
+        _activeMerges = 0;
     }
 
     static void DestroyObj(GameObject go)
@@ -145,8 +183,19 @@ public class SlotBar : MonoBehaviour
     {
         if (block == null || IsFull || IndexOf(block) >= 0) return false;
 
-        // Luôn xếp vào ô trống cuối hàng, không gom theo màu
-        _slots.Add(new Entry { block = block, arrived = false });
+        // Tìm từ cuối hàng sang trái xe cùng màu gần nhất, chèn ngay sau nó.
+        // Các xe phía sau tự lùi 1 ô (xe đã tới trượt trong Update, xe đang chạy đọc lại đích mỗi frame).
+        int insertAt = _slots.Count;
+        for (int i = _slots.Count - 1; i >= 0; i--)
+        {
+            var b = _slots[i].block;
+            if (b != null && b.data.color == block.data.color)
+            {
+                insertAt = i + 1;
+                break;
+            }
+        }
+        _slots.Insert(insertAt, new Entry { block = block, arrived = false });
         OnChanged?.Invoke();
         return true;
     }
@@ -190,8 +239,16 @@ public class SlotBar : MonoBehaviour
                 counts[c] = counts.TryGetValue(c, out var n) ? n + 1 : 1;
                 if (counts[c] >= matchCount)
                 {
-                    RemoveArrived(c, matchCount);
-                    EventBus.RaiseMatched(c);
+                    var group = TakeArrived(c, matchCount);
+                    if (Application.isPlaying)
+                    {
+                        StartCoroutine(MergeEffect(group, c));
+                    }
+                    else
+                    {
+                        foreach (var b in group) DestroyObj(b.gameObject);
+                        EventBus.RaiseMatched(c);
+                    }
                     found = true;
                     break;
                 }
@@ -199,20 +256,109 @@ public class SlotBar : MonoBehaviour
         }
     }
 
-    void RemoveArrived(BlockColor color, int amount)
+    /// Gỡ các xe đã tới cùng màu khỏi hàng chờ (không Destroy), trả về theo thứ tự slot trái -> phải.
+    List<Block> TakeArrived(BlockColor color, int amount)
     {
+        var taken = new List<Block>(amount);
         for (int i = 0; i < _slots.Count && amount > 0;)
         {
             var e = _slots[i];
             if (e.arrived && e.block.data.color == color)
             {
                 _slots.RemoveAt(i);
-                DestroyObj(e.block.gameObject);
+                taken.Add(e.block);
                 amount--;
             }
             else i++;
         }
+        return taken;
     }
+
+    // ───────────────────────── Hiệu ứng gộp ─────────────────────────
+
+    IEnumerator MergeEffect(List<Block> group, BlockColor color)
+    {
+        _activeMerges++;
+        _merging.AddRange(group);
+
+        int n = group.Count;
+        int mid = n / 2;                              // xe ở giữa theo thứ tự slot
+        Vector3 lift = transform.up * liftHeight;
+
+        var start = new Vector3[n];
+        var lifted = new Vector3[n];
+        var scale0 = new Vector3[n];
+        for (int i = 0; i < n; i++)
+        {
+            start[i] = group[i].transform.position;
+            lifted[i] = start[i] + lift;
+            scale0[i] = group[i].transform.localScale;
+        }
+
+        // 1. Nâng cả 3 xe lên
+        yield return Tween(liftDuration, k =>
+        {
+            float e = EaseOut(k);
+            for (int i = 0; i < n; i++)
+                group[i].transform.position = Vector3.LerpUnclamped(start[i], lifted[i], e);
+        });
+
+        // 2. 2 xe bên bay vào xe giữa, thu nhỏ dần
+        Vector3 target = lifted[mid];
+        yield return Tween(gatherDuration, k =>
+        {
+            float e = EaseIn(k);
+            for (int i = 0; i < n; i++)
+            {
+                if (i == mid) continue;
+                var t = group[i].transform;
+                t.position = Vector3.LerpUnclamped(lifted[i], target, e);
+                t.localScale = Vector3.LerpUnclamped(scale0[i], scale0[i] * gatherScale, e);
+            }
+        });
+
+        for (int i = 0; i < n; i++)
+        {
+            if (i == mid) continue;
+            _merging.Remove(group[i]);
+            Destroy(group[i].gameObject);
+        }
+        EventBus.RaiseMatched(color);                 // khoảnh khắc gộp: âm thanh / hạt / điểm nghe ở đây
+
+        // 3. Xe giữa kéo dãn trục dọc
+        Transform center = group[mid].transform;
+        Vector3 s0 = scale0[mid];
+        yield return Tween(stretchDuration, k =>
+        {
+            float y = Mathf.Lerp(1f, stretchY, EaseOut(k));
+            center.localScale = new Vector3(s0.x, s0.y * y, s0.z);
+        });
+
+        // 4. Thu về 0 rồi biến mất
+        Vector3 s1 = center.localScale;
+        yield return Tween(vanishDuration, k =>
+            center.localScale = Vector3.LerpUnclamped(s1, Vector3.zero, EaseIn(k)));
+
+        _merging.Remove(group[mid]);
+        Destroy(center.gameObject);
+        _activeMerges--;
+    }
+
+    static IEnumerator Tween(float duration, System.Action<float> step)
+    {
+        if (duration > 0f)
+        {
+            for (float t = 0f; t < duration; t += Time.deltaTime)
+            {
+                step(t / duration);
+                yield return null;
+            }
+        }
+        step(1f);
+    }
+
+    static float EaseOut(float k) => 1f - (1f - k) * (1f - k);
+    static float EaseIn(float k) => k * k;
 
     // Xe đã tới trượt mượt về đúng vị trí khi danh sách thay đổi
     void Update()

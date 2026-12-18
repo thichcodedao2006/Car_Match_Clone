@@ -1,8 +1,6 @@
 ﻿using System.Collections.Generic;
-using System.Runtime.CompilerServices;
+
 using UnityEngine;
-using UnityEngine.InputSystem.iOS;
-using UnityEngine.Rendering;
 
 /*
  * Tìm đường từ ô của xe tới một ô lối ra bằng BFS (4 hướng).

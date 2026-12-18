@@ -22,3 +22,6 @@ MonoBehaviour:
   - color: 2
     symbol: 89
     material: {fileID: 2100000, guid: e45a43f158546b54eacc5e76c849fb0b, type: 2}
+  - color: 3
+    symbol: 71
+    material: {fileID: 2100000, guid: bae9976f814e4b54b9b29192cb036c41, type: 2}

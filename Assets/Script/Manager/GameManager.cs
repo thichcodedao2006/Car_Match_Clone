@@ -11,8 +11,10 @@ public enum GameState { Playing, Win, Lose }
  *   -> slotBar.Reserve (giữ chỗ ngay) -> xe chạy tới slot đã giữ
  *   -> slotBar.Arrive (gộp 3) -> kiểm tra thắng/thua.
  *
- * Level: GameManager giữ danh sách LevelData. Thắng -> đợi nextLevelDelay giây
+ * Level: GameManager giữ danh sách LevelData. NextLevel() / LoadLevel()
  * -> phát EventBus.LevelChanged(level mới) -> GridManager nhận signal và build lại.
+ * Thắng: mặc định đứng ở trạng thái Win, UIManager hiện WinPanel (nút Next gọi NextLevel).
+ * Bật autoNextLevel thì tự chuyển màn sau nextLevelDelay giây như trước.
  * Trạng thái ván (Playing/Win/Lose) phát qua EventBus.GameStateChanged.
  *
  * Đích của xe được đọc lại mỗi frame, vì slot đã giữ có thể dịch
@@ -31,7 +33,9 @@ public class GameManager : MonoBehaviour
     public List<LevelData> levels = new List<LevelData>();
     [Tooltip("Màn bắt đầu khi bấm Play (để test nhanh một màn)")]
     public int startLevelIndex = 0;
-    [Tooltip("Thời gian chờ sau khi thắng trước khi chuyển màn")]
+    [Tooltip("Thắng thì tự chuyển màn. Tắt khi dùng WinPanel có nút Next")]
+    public bool autoNextLevel = false;
+    [Tooltip("Thời gian chờ sau khi thắng trước khi tự chuyển màn (chỉ khi bật autoNextLevel)")]
     public float nextLevelDelay = 1.2f;
     [Tooltip("Hết danh sách thì quay lại màn đầu")]
     public bool loopLevels = true;
@@ -44,6 +48,11 @@ public class GameManager : MonoBehaviour
     public bool showDebugGUI = true;
 
     public GameState State { get; private set; } = GameState.Playing;
+
+    /// Xe bấm hợp lệ, đã giữ chỗ và bắt đầu chạy (âm thanh click, rung nhẹ...).
+    public event System.Action<Block> OnBlockLaunched;
+    /// Bấm vào xe nhưng không đi được: không có đường, hàng chờ kín chỗ, hoặc xe không di chuyển được.
+    public event System.Action<Block> OnBlockBlocked;
 
     public int CurrentLevelIndex { get; private set; }
     public LevelData CurrentLevel =>
@@ -135,6 +144,8 @@ public class GameManager : MonoBehaviour
 
     IEnumerator NextLevelAfterDelay()
     {
+        // Đợi hiệu ứng gộp 3 cuối cùng diễn xong rồi mới đếm giờ chuyển màn
+        if (slotBar != null) yield return new WaitUntil(() => !slotBar.IsMerging);
         yield return new WaitForSeconds(nextLevelDelay);
         NextLevel();
     }
@@ -151,16 +162,19 @@ public class GameManager : MonoBehaviour
     void HandleBlockClicked(Block block)
     {
         if (State != GameState.Playing || block == null || block.data == null) return;
-        if (!block.data.moveable) return;
-
         Vector2Int pos = block.currentPosition;
         if (grid.GetBlockView(pos) != block) return;   // xe đã rời lưới
 
-        if (!slotBar.CanReserve) return;               // hàng chờ đã kín chỗ (tính cả xe đang chạy)
+        if (!block.data.moveable || !slotBar.CanReserve)   // xe đứng yên / hàng chờ đã kín chỗ (tính cả xe đang chạy)
+        {
+            OnBlockBlocked?.Invoke(block);
+            return;
+        }
 
         List<Vector2Int> path = PathFinder.FindPathToExit(grid, pos);
         if (path == null || path.Count == 0)
         {
+            OnBlockBlocked?.Invoke(block);
             StartCoroutine(Shake(block.transform));
             return;
         }
@@ -168,6 +182,7 @@ public class GameManager : MonoBehaviour
         grid.RemoveBlock(pos);
         slotBar.Reserve(block);                        // giữ chỗ ngay lúc bấm
         StartCoroutine(DriveToSlot(block, path));
+        OnBlockLaunched?.Invoke(block);
     }
 
     IEnumerator DriveToSlot(Block block, List<Vector2Int> path)
@@ -247,7 +262,7 @@ public class GameManager : MonoBehaviour
         if (slotBar.IsEmpty && grid.IsCleared())
         {
             SetState(GameState.Win);
-            StartCoroutine(NextLevelAfterDelay());
+            if (autoNextLevel) StartCoroutine(NextLevelAfterDelay());
         }
     }
 

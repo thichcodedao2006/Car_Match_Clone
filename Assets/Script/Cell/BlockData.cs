@@ -8,7 +8,8 @@ public enum BlockColor
 {
     RED,
     BLUE,
-    YELLOW
+    YELLOW,
+    GREEN
 }
 
 public class BlockData 
